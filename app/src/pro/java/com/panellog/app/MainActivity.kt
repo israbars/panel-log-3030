@@ -1840,7 +1840,7 @@ class MainActivity : Activity() {
             }.show()
     }
 
-    private fun histLimit(): Int = prefs().getInt("histLimit", 50)
+    private fun histLimit(): Int = 0
 
     private fun finishCapture() {
         disconnect()
@@ -3040,9 +3040,6 @@ class MainActivity : Activity() {
         box.addView(label(I18n.t("techName")))
         val nameE = input(I18n.t("techName"), techName()).apply { setSingleLine() }
         box.addView(nameE)
-        box.addView(label(I18n.t("histLimit")))
-        val histE = input("50", histLimit().toString()).apply { setSingleLine(); inputType = android.text.InputType.TYPE_CLASS_NUMBER }
-        box.addView(histE)
         var aiInstrE: EditText? = null
         if (isAiEdition()) {
             box.addView(label(I18n.t("aiInstrTitle")))
@@ -3057,7 +3054,6 @@ class MainActivity : Activity() {
         AlertDialog.Builder(this).setTitle(I18n.t("settings")).setView(dlgSv)
             .setPositiveButton(I18n.t("ok")) { _, _ ->
                 val ed = prefs().edit().putString("techName", nameE.text.toString().trim())
-                    .putInt("histLimit", histE.text.toString().toIntOrNull()?.coerceIn(0, 100000) ?: 50)
                 if (aiInstrE != null) ed.putString("aiCustomPrompt", aiInstrE.text.toString().trim())
                 ed.apply()
                 val heSel = lg.checkedRadioButtonId == he.id
@@ -3126,17 +3122,9 @@ class MainActivity : Activity() {
                 layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(44)).apply { topMargin = dp(8) }
             })
         }
-        val qIn = input(I18n.t("aiAskHint"), "", true)
-        box.addView(qIn)
-        box.addView(row(
-            btn(I18n.t("aiModeGemini"), true) {
-                val q = qIn.text.toString().trim()
-                if (q.isEmpty()) return@btn
-                val ctx = if (s != null) AiHelper.buildFullSiteContext(s, store.panels(s.id), store.faults(s.id), store.records(s.id), store, 60) else ""
-                sendPromptToGeminiApp(q, ctx, s?.name ?: "")
-            },
-            btn(I18n.t("back")) { go(aiReturnScr) }
-        ).apply { setPadding(0, dp(4), 0, 0) })
+        box.addView(btn(I18n.t("back")) { go(aiReturnScr) }.apply {
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(44)).apply { topMargin = dp(12) }
+        })
         return sv
     }
 
