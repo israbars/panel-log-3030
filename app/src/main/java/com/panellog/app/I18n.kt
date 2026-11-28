@@ -312,7 +312,17 @@ object I18n {
         "aiSendTo" to ("Открыть в Gemini / ИИ" to "פתח ב-Gemini / AI"),
         "aiInstrTitle" to ("📝 Мои инструкции для ИИ" to "📝 ההנחיות שלי ל-AI"),
         "aiInstrHint" to ("Например: группируй ошибки по шлейфам, выделяй повторяющиеся датчики, сначала пиши главную причину…" to "לדוגמה: קבץ תקלות לפי לופים, סמן גלאים חוזרים, רשום קודם את הסיבה העיקרית…"),
-        "aiInstrSaved" to ("Инструкции для ИИ сохранены" to "הנחיות ה-AI נשמרו")
+        "aiInstrSaved" to ("Инструкции для ИИ сохранены" to "הנחיות ה-AI נשמרו"),
+        // Мульти-USB (несколько адаптеров через хаб)
+        "pickAdapter" to ("Выберите USB-адаптер" to "בחר מתאם USB"),
+        "switchAdapter" to ("🔌 Сменить адаптер (%s)" to "🔌 החלף מתאם (%s)"),
+        "renameAdapter" to ("Имя адаптера" to "שם המתאם"),
+        "adapterHint" to ("Например: Адаптер 1 (зелёный)" to "לדוגמה: מתאם 1 (ירוק)"),
+        "connectedMulti" to ("Подключено адаптеров: %d · %d бод" to "מחוברים %d מתאמים · %d baud"),
+        "noPanelAssigned" to ("Выбрать панель" to "בחר רכזת"),
+        "portCounter" to ("%d байт · %d соб.%s" to "%d בתים · %d אירועים%s"),
+        "usbWaitingPerm" to ("Запрос доступа USB (%d/%d)…" to "מבקש הרשאת USB (%d/%d)…"),
+        "adapterDetached" to ("Отключён: %s" to "נותק: %s")
     )
 
     fun t(key: String): String = T[key]?.let { if (he) it.second else it.first } ?: key

@@ -46,6 +46,7 @@ import android.widget.TextView
 import android.widget.Toast
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
+import com.hoho.android.usbserial.driver.UsbSerialDriver
 import com.hoho.android.usbserial.driver.UsbSerialPort
 import com.hoho.android.usbserial.driver.UsbSerialProber
 import com.hoho.android.usbserial.util.SerialInputOutputManager
@@ -60,7 +61,7 @@ import java.util.Locale
  * G1 Hotelo — локальная версия: объекты, снятие лога с панели NFS2-3030,
  * автосравнение с прошлым логом, карточки неисправностей, отчёт за период.
  */
-class MainActivity : Activity(), SerialInputOutputManager.Listener {
+class MainActivity : Activity() {
 
     companion object {
         private const val ACTION_USB_PERMISSION = "com.panellog.app.USB_PERMISSION"
@@ -100,10 +101,33 @@ class MainActivity : Activity(), SerialInputOutputManager.Listener {
     private var recList: LinearLayout? = null
     private var recCount: TextView? = null
 
-    // USB / снятие лога
-    private var port: UsbSerialPort? = null
-    private var ioManager: SerialInputOutputManager? = null
-    private var pendingConnect = false
+    // USB / снятие лога (поддержка 1 адаптера для снятия лога и нескольких адаптеров через хаб для Живого монитора)
+    private inner class PortSession(
+        val device: UsbDevice,
+        val adapterKey: String,
+        val serialShort: String,
+        var port: UsbSerialPort?,
+        var panelId: String?,
+        val bytes: ByteArrayOutputStream = ByteArrayOutputStream(),
+        var lastEventCount: Int = 0,
+        var sentLines: Int = 0,
+        var sentBytes: Int = 0,
+        var lastTime: String = "",
+        var pendingBeep: Boolean = true,
+        var baseAddrs: Set<String> = emptySet(),
+        val activeAddrs: LinkedHashSet<String> = LinkedHashSet(),
+        var ioManager: SerialInputOutputManager? = null,
+        var flushRunnable: Runnable? = null,
+        var connected: Boolean = true
+    )
+
+    private val openPorts = ArrayList<PortSession>()
+    private val pendingPermQueue = ArrayDeque<UsbDevice>()
+    private var pendingPermDevice: UsbDevice? = null
+    private var permReqTotal = 0
+    private var permReqDone = 0
+    private var singleSelectedDeviceId: Int? = null
+    private var singleAdapterName = ""
     private val captureBytes = ByteArrayOutputStream()
     private var captureStatus = ""
     private var captureError = false
@@ -111,16 +135,12 @@ class MainActivity : Activity(), SerialInputOutputManager.Listener {
     private var captureCounterView: TextView? = null
     private var capturePreview: TextView? = null
     private var captureConnectBtn: Button? = null
+    private var switchAdapterBtn: Button? = null
+    private var livePortsBox: LinearLayout? = null
     private var renderScheduled = false
     private var lastEventCount = 0
-    private var liveSentLines = 0
-    private var liveSentBytes = 0
-    private var liveLastTime = ""
-    private var livePendingBeep = true
-    private var liveBaseAddrs: Set<String> = emptySet()
-    private val liveActiveAddrs = LinkedHashSet<String>()
     private val captureRender = Runnable { renderScheduled = false; updateCaptureViews() }
-    private val liveFlush = Runnable { flushLivePush() }
+    private fun hasOpenPort(): Boolean = openPorts.any { it.connected }
 
     // удалённый приём событий с первого телефона (ntfy.sh)
     private data class RemoteMsg(val id: String, val ts: Long, val text: String, var hint: String = "")
@@ -159,13 +179,18 @@ class MainActivity : Activity(), SerialInputOutputManager.Listener {
     private val usbReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
             when (intent.action) {
-                ACTION_USB_PERMISSION -> if (pendingConnect) {
-                    pendingConnect = false
-                    if (intent.getBooleanExtra(UsbManager.EXTRA_PERMISSION_GRANTED, false)) connect()
-                    else setCapture(I18n.t("permDenied"), true)
+                ACTION_USB_PERMISSION -> {
+                    val granted = intent.getBooleanExtra(UsbManager.EXTRA_PERMISSION_GRANTED, false)
+                    val dev: UsbDevice? = if (Build.VERSION.SDK_INT >= 33)
+                        intent.getParcelableExtra(UsbManager.EXTRA_DEVICE, UsbDevice::class.java)
+                    else @Suppress("DEPRECATION") intent.getParcelableExtra(UsbManager.EXTRA_DEVICE)
+                    onUsbPermissionResult(dev, granted)
                 }
-                UsbManager.ACTION_USB_DEVICE_DETACHED -> if (port != null) {
-                    disconnect(); setCapture(I18n.t("detached"), true)
+                UsbManager.ACTION_USB_DEVICE_DETACHED -> {
+                    val dev: UsbDevice? = if (Build.VERSION.SDK_INT >= 33)
+                        intent.getParcelableExtra(UsbManager.EXTRA_DEVICE, UsbDevice::class.java)
+                    else @Suppress("DEPRECATION") intent.getParcelableExtra(UsbManager.EXTRA_DEVICE)
+                    onUsbDetached(dev)
                 }
             }
         }
@@ -199,9 +224,13 @@ class MainActivity : Activity(), SerialInputOutputManager.Listener {
 
     /** Переходник вставлен: сразу к снятию лога (на открытом или последнем объекте). */
     private fun autoCapture() {
-        if (port != null) return
+        if (scr == Scr.CAPTURE) {
+            // в Живом мониторе подхватываем новые адаптеры на лету, не прерывая уже открытые
+            if (captureKind == "live" || !hasOpenPort()) connect()
+            return
+        }
+        if (hasOpenPort()) return
         when (scr) {
-            Scr.CAPTURE -> connect()
             Scr.HOME -> {
                 val last = prefs().getString("lastSiteId", null)?.let { store.site(it) }
                 if (last == null) { toast(I18n.t("pickSite")); return }
@@ -263,6 +292,7 @@ class MainActivity : Activity(), SerialInputOutputManager.Listener {
         title = getString(R.string.app_name)
         faultListBox = null
         captureStatusView = null; captureCounterView = null; capturePreview = null; captureConnectBtn = null
+        switchAdapterBtn = null; livePortsBox = null
         remoteStatusView = null; remoteListView = null; remoteBtnView = null; remoteSiteBtn = null
         val v = when (scr) {
             Scr.HOME -> homeView()
@@ -964,32 +994,30 @@ class MainActivity : Activity(), SerialInputOutputManager.Listener {
     // ================================================================ Снятие лога
 
     private fun startCapture() {
+        disconnect(clearSessions = true)
         captureBytes.reset()
         lastEventCount = 0
-        liveSentLines = 0
-        liveSentBytes = 0
-        liveLastTime = ""
-        livePendingBeep = true
-        initLiveTracking()
+        singleSelectedDeviceId = null
+        singleAdapterName = ""
         captureStatus = ""
         go(Scr.CAPTURE)
         connect()
     }
 
-    /** Снимок активных адресов панели для подсказок в «Живом мониторе» (базу не меняет). */
-    private fun initLiveTracking() {
-        liveActiveAddrs.clear()
+    /** Снимок активных адресов конкретной панели для подсказок в «Живом мониторе» (базу не меняет). */
+    private fun initSessionLiveTracking(s: PortSession) {
+        s.activeAddrs.clear()
         val sid = siteId
-        val pid = capturePanelId
-        if (captureKind != "live" || sid == null || pid == null) {
-            liveBaseAddrs = emptySet()
+        val pid = s.panelId
+        if (captureKind != "live" || sid == null) {
+            s.baseAddrs = emptySet()
             return
         }
         val addrs = store.faults(sid)
-            .filter { it.panelId == pid && it.active && !it.isManual && it.address.isNotEmpty() }
+            .filter { (pid == null || it.panelId == pid) && it.active && !it.isManual && it.address.isNotEmpty() }
             .map { it.address }.toSet()
-        liveBaseAddrs = addrs
-        liveActiveAddrs.addAll(addrs)
+        s.baseAddrs = addrs
+        s.activeAddrs.addAll(addrs)
     }
 
     private fun translitSlug(raw: String): String {
@@ -1036,27 +1064,37 @@ class MainActivity : Activity(), SerialInputOutputManager.Listener {
         val cp = capturePanelId?.let { store.panel(it) }
         val isLive = captureKind == "live"
         val headTitle = (if (isLive) I18n.t("liveTitle") else I18n.t("capture")) +
-            (if (s != null) " · " + s.name else "") + (if (cp != null) " · " + cp.name else "")
+            (if (s != null) " · " + s.name else "") +
+            (if (!isLive && cp != null) " · " + cp.name else if (isLive && openPorts.size <= 1 && cp != null) " · " + cp.name else "")
         box.addView(tv(headTitle, 20f, true))
         val statusTv = tv(captureStatus.ifEmpty { I18n.t("notConnected") }, 14f, true,
             if (captureError) Color.rgb(200, 30, 30) else Color.rgb(21, 24, 28)).apply { setPadding(0, dp(8), 0, dp(4)) }
         captureStatusView = statusTv
         box.addView(statusTv)
         box.addView(tv(if (isLive) I18n.t("liveHint") else I18n.t("printHint"), 13f, color = Color.DKGRAY))
-        val connectBtn = btn(if (port == null) I18n.t("connect") else I18n.t("disconnect")) {
-            if (port == null) connect() else { disconnect(); setCapture(I18n.t("notConnected"), false) }
+        val connectBtn = btn(if (!hasOpenPort()) I18n.t("connect") else I18n.t("disconnect")) {
+            if (!hasOpenPort()) connect() else { disconnect(clearSessions = false); setCapture(I18n.t("notConnected"), false) }
         }
         captureConnectBtn = connectBtn
         if (isLive) {
             box.addView(row(
                 connectBtn,
                 btn(I18n.t("liveClear")) {
-                    captureBytes.reset(); lastEventCount = 0; liveSentLines = 0; liveSentBytes = 0; liveLastTime = ""
-                    initLiveTracking()
+                    for (ps in openPorts) {
+                        ps.bytes.reset(); ps.lastEventCount = 0; ps.sentLines = 0; ps.sentBytes = 0; ps.lastTime = ""; ps.pendingBeep = true
+                        initSessionLiveTracking(ps)
+                    }
                     updateCaptureViews()
                 },
-                btn(I18n.t("close")) { disconnect(); captureBytes.reset(); captureKind = "faults"; go(Scr.SITE) }
+                btn(I18n.t("close")) { disconnect(clearSessions = true); captureBytes.reset(); captureKind = "faults"; go(Scr.SITE) }
             ).apply { setPadding(0, dp(8), 0, 0) })
+            val portsBox = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(0, dp(6), 0, 0)
+            }
+            livePortsBox = portsBox
+            box.addView(portsBox)
+            refreshLivePortsUi()
             box.addView(btn(I18n.t("liveShareLog"), true) { shareLiveTestFile() }.apply {
                 layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(46)).apply { topMargin = dp(6) }
             })
@@ -1083,7 +1121,9 @@ class MainActivity : Activity(), SerialInputOutputManager.Listener {
             remoteCard.addView(row(
                 btn(I18n.t("liveTestPush")) {
                     val t = liveTopic()
-                    val msg = I18n.t("liveTestMsg") + (if (s != null) "\n" + s.name else "") + (if (cp != null) " · " + cp.name else "")
+                    val pNames = openPorts.mapNotNull { it.panelId?.let { id -> store.panel(id)?.name } }.distinct()
+                        .ifEmpty { listOfNotNull(cp?.name) }.joinToString(" + ")
+                    val msg = I18n.t("liveTestMsg") + (if (s != null) "\n" + s.name else "") + (if (pNames.isNotEmpty()) " · $pNames" else "")
                     pushNtfy(t, msg, false)
                 },
                 btn(I18n.t("liveShareLink")) {
@@ -1093,6 +1133,16 @@ class MainActivity : Activity(), SerialInputOutputManager.Listener {
             box.addView(remoteCard)
         } else {
             box.addView(row(connectBtn, btn(I18n.t("finish"), true) { finishCapture() }).apply { setPadding(0, dp(8), 0, 0) })
+            val drvCount = try { UsbSerialProber.getDefaultProber().findAllDrivers(usbManager).size } catch (_: Exception) { 0 }
+            val swBtn = btn(I18n.f("switchAdapter", singleAdapterName.ifEmpty { "USB" })) {
+                val drivers = UsbSerialProber.getDefaultProber().findAllDrivers(usbManager)
+                if (drivers.size > 1) chooseAdapterDialog(drivers, forceSwitch = true)
+            }.apply {
+                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(42)).apply { topMargin = dp(6) }
+                visibility = if (drvCount > 1) View.VISIBLE else View.GONE
+            }
+            switchAdapterBtn = swBtn
+            box.addView(swBtn)
         }
         val counterTv = tv("", 13f, color = Color.rgb(60, 66, 75)).apply { setPadding(0, dp(8), 0, dp(4)) }
         captureCounterView = counterTv
@@ -1114,47 +1164,129 @@ class MainActivity : Activity(), SerialInputOutputManager.Listener {
             it.text = text
             it.setTextColor(if (error) Color.rgb(200, 30, 30) else Color.rgb(21, 24, 28))
         }
-        captureConnectBtn?.text = if (port == null) I18n.t("connect") else I18n.t("disconnect")
+        captureConnectBtn?.text = if (!hasOpenPort()) I18n.t("connect") else I18n.t("disconnect")
+        if (captureKind == "live") refreshLivePortsUi()
+        else switchAdapterBtn?.let { sw ->
+            val drvCount = try { UsbSerialProber.getDefaultProber().findAllDrivers(usbManager).size } catch (_: Exception) { 0 }
+            sw.visibility = if (drvCount > 1) View.VISIBLE else View.GONE
+            sw.text = I18n.f("switchAdapter", singleAdapterName.ifEmpty { "USB" })
+        }
+    }
+
+    /** Карточки подключённых адаптеров в режиме Живого монитора: статус, привязка к панели и переименование. */
+    private fun refreshLivePortsUi() {
+        val box = livePortsBox ?: return
+        box.removeAllViews()
+        if (captureKind != "live" || openPorts.isEmpty()) return
+        for ((idx, ps) in openPorts.withIndex()) {
+            val c = card().apply {
+                background = rounded(
+                    if (ps.connected) Color.rgb(240, 250, 243) else Color.rgb(252, 242, 242),
+                    10,
+                    if (ps.connected) Color.rgb(175, 220, 185) else Color.rgb(230, 180, 180)
+                )
+            }
+            val dot = if (ps.connected) "🟢 " else "🔴 "
+            val aName = adapterLabel(ps.adapterKey, ps.device, idx)
+            val pName = ps.panelId?.let { store.panel(it)?.name } ?: I18n.t("noPanelAssigned")
+            val top = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+            }
+            top.addView(tv(dot + aName, 14f, true).apply {
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            })
+            top.addView(btn("$pName ▼") { pickPanelForSession(ps) }.apply {
+                textSize = 12f
+                setPadding(dp(10), 0, dp(10), 0)
+                background = rounded(Color.WHITE, 8, Color.rgb(170, 185, 200))
+                setTextColor(Color.rgb(21, 24, 28))
+                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(34)).apply { leftMargin = dp(6) }
+            })
+            top.addView(btn("✎") { renameAdapterDialog(ps.adapterKey, ps.device, idx) }.apply {
+                textSize = 14f
+                setPadding(dp(10), 0, dp(10), 0)
+                background = rounded(Color.WHITE, 8, Color.rgb(195, 201, 209))
+                setTextColor(Color.rgb(21, 24, 28))
+                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(34)).apply { leftMargin = dp(4) }
+            })
+            c.addView(top)
+            val remBase = ps.activeAddrs.count { it in ps.baseAddrs }
+            val extraNew = ps.activeAddrs.count { it !in ps.baseAddrs }
+            val extra = (if (ps.lastTime.isNotEmpty()) " · ${ps.lastTime}" else "") +
+                (if (ps.baseAddrs.isNotEmpty()) I18n.f("liveRemain", remBase, ps.baseAddrs.size) +
+                    (if (extraNew > 0) I18n.f("liveExtraNew", extraNew) else "") else "")
+            c.addView(tv(I18n.f("portCounter", ps.bytes.size(), ps.lastEventCount, extra), 12f, color = Color.rgb(60, 66, 75)).apply {
+                setPadding(0, dp(4), 0, 0)
+            })
+            box.addView(c)
+        }
     }
 
     private fun updateCaptureViews() {
+        if (captureKind == "live") {
+            var totalBytes = 0
+            var totalLines = 0
+            var totalEvents = 0
+            var latestTime = ""
+            val evLines = ArrayList<String>()
+            val paperParts = ArrayList<String>()
+            val multi = openPorts.size > 1
+            for ((idx, ps) in openPorts.withIndex()) {
+                val bytes = ps.bytes.toByteArray()
+                totalBytes += bytes.size
+                val d = PanelDecoder.decode(bytes)
+                val events = if (d.graphic) PanelDecoder.parse(d.visualLines) else emptyList()
+                ps.lastEventCount = events.size
+                totalLines += d.visualLines.size
+                totalEvents += events.size
+                if (ps.lastTime > latestTime) latestTime = ps.lastTime
+                val tag = if (multi) "[" + (ps.panelId?.let { store.panel(it)?.name } ?: adapterLabel(ps.adapterKey, ps.device, idx)) + "] " else ""
+                if (events.isNotEmpty()) {
+                    for (e in events.takeLast(if (multi) 15 else 30)) {
+                        val sb = StringBuilder()
+                        val ev = e.event.trim()
+                        sb.append(tag).append(e.date).append(' ').append(e.time)
+                        if (ev.isNotEmpty()) sb.append(" · ").append(I18n.panel(ev))
+                        sb.append('\n')
+                        sb.append(if (e.isSystem) I18n.t("system") else e.address).append("  ").append(I18n.panel(e.problem))
+                        val pl = listOf(e.label, e.label2).filter { it.isNotEmpty() }.joinToString(" · ")
+                        if (pl.isNotEmpty()) sb.append("  ").append(pl)
+                        evLines.add(sb.toString())
+                    }
+                }
+                if (d.visualLines.isNotEmpty()) {
+                    paperParts.add("=== $tag${I18n.t("paperView")} (${d.visualLines.size}) ===\n" +
+                        PanelDecoder.logicalLines(d.visualLines.takeLast(if (multi) 20 else 40)).joinToString("\n"))
+                } else if (bytes.isNotEmpty()) {
+                    paperParts.add("=== $tag HEX ===\n" + hexDump(bytes.takeLast(256).toByteArray()))
+                }
+            }
+            lastEventCount = totalEvents
+            refreshLivePortsUi()
+            val singleTrack = if (openPorts.size == 1) {
+                val ps = openPorts[0]
+                val remBase = ps.activeAddrs.count { it in ps.baseAddrs }
+                val extraNew = ps.activeAddrs.count { it !in ps.baseAddrs }
+                if (ps.baseAddrs.isNotEmpty()) I18n.f("liveRemain", remBase, ps.baseAddrs.size) +
+                    (if (extraNew > 0) I18n.f("liveExtraNew", extraNew) else "") else ""
+            } else ""
+            val tm = (if (latestTime.isNotEmpty()) " · $latestTime" else "") + singleTrack
+            captureCounterView?.text = I18n.f("liveCounter", totalBytes, totalLines, totalEvents, tm)
+            if (totalBytes == 0) {
+                capturePreview?.text = I18n.t("liveWaiting")
+                return
+            }
+            val out = StringBuilder()
+            if (evLines.isNotEmpty()) out.append(evLines.joinToString("\n\n")).append("\n\n")
+            if (paperParts.isNotEmpty()) out.append(paperParts.joinToString("\n\n"))
+            capturePreview?.text = out.toString().trimEnd()
+            return
+        }
         val bytes = captureBytes.toByteArray()
         val d = PanelDecoder.decode(bytes)
         val events = if (d.graphic) PanelDecoder.parse(d.visualLines) else emptyList()
         lastEventCount = events.size
-        if (captureKind == "live") {
-            val remBase = liveActiveAddrs.count { it in liveBaseAddrs }
-            val extraNew = liveActiveAddrs.count { it !in liveBaseAddrs }
-            val tm = (if (liveLastTime.isNotEmpty()) " · $liveLastTime" else "") +
-                (if (liveBaseAddrs.isNotEmpty()) I18n.f("liveRemain", remBase, liveBaseAddrs.size) +
-                    (if (extraNew > 0) I18n.f("liveExtraNew", extraNew) else "") else "")
-            captureCounterView?.text = I18n.f("liveCounter", bytes.size, d.visualLines.size, events.size, tm)
-            if (bytes.isEmpty()) {
-                capturePreview?.text = I18n.t("liveWaiting")
-                return
-            }
-            val sb = StringBuilder()
-            if (events.isNotEmpty()) {
-                for (e in events.takeLast(30)) {
-                    val ev = e.event.trim()
-                    sb.append(e.date).append(' ').append(e.time)
-                    if (ev.isNotEmpty()) sb.append(" · ").append(I18n.panel(ev))
-                    sb.append('\n')
-                    sb.append(if (e.isSystem) I18n.t("system") else e.address).append("  ").append(I18n.panel(e.problem))
-                    val pl = listOf(e.label, e.label2).filter { it.isNotEmpty() }.joinToString(" · ")
-                    if (pl.isNotEmpty()) sb.append("  ").append(pl)
-                    sb.append("\n\n")
-                }
-            }
-            if (d.visualLines.isNotEmpty()) {
-                sb.append("=== ").append(I18n.t("paperView")).append(" (").append(d.visualLines.size).append(") ===\n")
-                sb.append(PanelDecoder.logicalLines(d.visualLines.takeLast(40)).joinToString("\n"))
-            } else {
-                sb.append(hexDump(bytes.takeLast(256).toByteArray()))
-            }
-            capturePreview?.text = sb.toString().trimEnd()
-            return
-        }
         captureCounterView?.text = I18n.f("received", bytes.size, events.size)
         capturePreview?.text = events.takeLast(60).joinToString("\n") { e ->
             (if (e.isSystem) I18n.t("system") else e.address) + "  " + e.problem +
@@ -1205,19 +1337,20 @@ class MainActivity : Activity(), SerialInputOutputManager.Listener {
     private fun isTroubleEvent(s: String): Boolean =
         s.contains("תקלה") || s.contains("TROUBL", ignoreCase = true)
 
-    private fun flushLivePush() {
-        livePendingBeep = true
+    private fun flushLivePush(ps: PortSession) {
+        ps.pendingBeep = true
         if (captureKind != "live") return
-        val bytes = captureBytes.toByteArray()
+        val bytes = ps.bytes.toByteArray()
         if (bytes.isEmpty()) return
         val s = siteId?.let { store.site(it) }
-        val cp = capturePanelId?.let { store.panel(it) }
-        val head = "📡 " + listOfNotNull(s?.name, cp?.name, liveLastTime.ifEmpty { null }).joinToString(" · ")
+        val pName = ps.panelId?.let { store.panel(it)?.name }
+            ?: adapterLabel(ps.adapterKey, ps.device, openPorts.indexOf(ps).coerceAtLeast(0))
+        val head = "📡 " + listOfNotNull(s?.name, pName, ps.lastTime.ifEmpty { null }).joinToString(" · ")
         val d = PanelDecoder.decode(bytes)
-        if (d.graphic && d.visualLines.size > liveSentLines) {
-            val newVis = d.visualLines.subList(liveSentLines, d.visualLines.size)
-            liveSentLines = d.visualLines.size
-            liveSentBytes = bytes.size
+        if (d.graphic && d.visualLines.size > ps.sentLines) {
+            val newVis = d.visualLines.subList(ps.sentLines, d.visualLines.size)
+            ps.sentLines = d.visualLines.size
+            ps.sentBytes = bytes.size
             val evs = PanelDecoder.parse(newVis)
             var hasFire = false
             val body = if (evs.isNotEmpty()) {
@@ -1246,7 +1379,7 @@ class MainActivity : Activity(), SerialInputOutputManager.Listener {
                     val pl = listOf(e.label, e.label2).filter { it.isNotEmpty() }.joinToString(" · ")
                     val det = listOf(e.zone, if (e.devType.isNotEmpty()) I18n.devType(e.devType) else "")
                         .filter { it.isNotEmpty() }.joinToString(" · ")
-                    val hint = liveCompareHint(e.address, ev)
+                    val hint = compareHint(e.address, ev, ps.baseAddrs, ps.activeAddrs)
                     listOf(l1, l2, pl, det, hint).filter { it.isNotEmpty() }.joinToString("\n")
                 }
             } else {
@@ -1255,13 +1388,14 @@ class MainActivity : Activity(), SerialInputOutputManager.Listener {
                 raw
             }
             pushNtfy(liveTopic(), "$head\n$body", true, hasFire)
-        } else if (!d.graphic && bytes.size > liveSentBytes) {
-            val slice = bytes.copyOfRange(liveSentBytes, bytes.size)
-            liveSentBytes = bytes.size
+        } else if (!d.graphic && bytes.size > ps.sentBytes) {
+            val slice = bytes.copyOfRange(ps.sentBytes, bytes.size)
+            ps.sentBytes = bytes.size
             val txt = PanelDecoder.decode(slice).visualLines.joinToString("\n").ifBlank { hexDump(slice) }
             val hasFire = isFireEvent(txt) && !isClearedEvent(txt) && !isAckEvent(txt)
             pushNtfy(liveTopic(), "$head\n$txt", true, hasFire)
         }
+        refreshLivePortsUi()
     }
 
     /** Сверка события со списком адресов в памяти (базу не меняет). */
@@ -1301,9 +1435,6 @@ class MainActivity : Activity(), SerialInputOutputManager.Listener {
         }
     }
 
-    private fun liveCompareHint(addr: String, ev: String): String =
-        compareHint(addr, ev, liveBaseAddrs, liveActiveAddrs)
-
     private fun cleanTopic(raw: String): String =
         raw.trim().removePrefix("https://ntfy.sh/").removePrefix("http://ntfy.sh/")
             .trim('/').replace(Regex("[^A-Za-z0-9_-]"), "")
@@ -1335,28 +1466,33 @@ class MainActivity : Activity(), SerialInputOutputManager.Listener {
     }
 
     private fun shareLiveTestFile() {
-        val raw = captureBytes.toByteArray()
-        if (raw.isEmpty()) { toast(I18n.t("noData")); return }
+        val withData = openPorts.filter { it.bytes.size() > 0 }
+        if (withData.isEmpty()) { toast(I18n.t("noData")); return }
         try {
             val s = siteId?.let { store.site(it) }
-            val cp = capturePanelId?.let { store.panel(it) }
-            val d = PanelDecoder.decode(raw)
             val sb = StringBuilder()
             sb.append("=== G1 Hotelo Pro: тест живого монитора TB5 ===\n")
             sb.append("Объект: ").append(s?.name ?: "").append('\n')
-            sb.append("Панель: ").append(cp?.name ?: "").append('\n')
+            sb.append("Адаптеров с данными: ").append(withData.size).append('\n')
             sb.append("Время: ").append(fmt(System.currentTimeMillis())).append('\n')
-            sb.append("Байт: ").append(raw.size).append('\n')
             sb.append("Версия приложения: ").append(appVersion()).append("\n\n")
-            if (d.graphic) {
-                val ev = PanelDecoder.parse(d.visualLines)
-                sb.append("=== СОБЫТИЯ (").append(ev.size).append(") ===\n")
-                for (e in ev) sb.append(listOf(e.date, e.time, e.event.trim(), e.address, e.zone, e.devType, e.problem, e.label, e.label2, e.node).joinToString("\t")).append('\n')
-                sb.append("\n=== КАК НА БУМАГЕ (").append(d.visualLines.size).append(" строк) ===\n")
-                sb.append(PanelDecoder.logicalLines(d.visualLines).joinToString("\n")).append("\n\n")
-                if (d.unknownGlyphs.isNotEmpty()) sb.append("=== НЕЗНАКОМЫЕ СИМВОЛЫ ===\n").append(d.unknownGlyphs.joinToString("\n")).append("\n\n")
+            for ((idx, ps) in withData.withIndex()) {
+                val raw = ps.bytes.toByteArray()
+                val pName = ps.panelId?.let { store.panel(it)?.name } ?: ""
+                val aName = adapterLabel(ps.adapterKey, ps.device, idx)
+                val d = PanelDecoder.decode(raw)
+                sb.append("================ ").append(aName).append(if (pName.isNotEmpty()) " → $pName" else "")
+                    .append(" (").append(raw.size).append(" байт) ================\n")
+                if (d.graphic) {
+                    val ev = PanelDecoder.parse(d.visualLines)
+                    sb.append("=== СОБЫТИЯ (").append(ev.size).append(") ===\n")
+                    for (e in ev) sb.append(listOf(e.date, e.time, e.event.trim(), e.address, e.zone, e.devType, e.problem, e.label, e.label2, e.node).joinToString("\t")).append('\n')
+                    sb.append("\n=== КАК НА БУМАГЕ (").append(d.visualLines.size).append(" строк) ===\n")
+                    sb.append(PanelDecoder.logicalLines(d.visualLines).joinToString("\n")).append("\n\n")
+                    if (d.unknownGlyphs.isNotEmpty()) sb.append("=== НЕЗНАКОМЫЕ СИМВОЛЫ ===\n").append(d.unknownGlyphs.joinToString("\n")).append("\n\n")
+                }
+                sb.append("=== HEX (сырые байты) ===\n").append(hexDump(raw)).append("\n\n")
             }
-            sb.append("=== HEX (сырые байты) ===\n").append(hexDump(raw))
             val out = File(store.dataDir(), "live_test_" + SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date()) + ".txt")
             out.writeText(sb.toString())
             shareFile(out, "text/plain")
@@ -1802,12 +1938,12 @@ class MainActivity : Activity(), SerialInputOutputManager.Listener {
     }
 
     private fun leaveCapture() {
-        mainHandler.removeCallbacks(liveFlush)
-        if (captureBytes.size() > 0) {
+        val hasData = captureBytes.size() > 0 || openPorts.any { it.bytes.size() > 0 }
+        if (hasData) {
             AlertDialog.Builder(this).setMessage(I18n.t("discardQ"))
-                .setPositiveButton(I18n.t("yes")) { _, _ -> disconnect(); captureBytes.reset(); captureKind = "faults"; go(Scr.SITE) }
+                .setPositiveButton(I18n.t("yes")) { _, _ -> disconnect(clearSessions = true); captureBytes.reset(); captureKind = "faults"; go(Scr.SITE) }
                 .setNegativeButton(I18n.t("no"), null).show()
-        } else { disconnect(); captureKind = "faults"; go(Scr.SITE) }
+        } else { disconnect(clearSessions = true); captureKind = "faults"; go(Scr.SITE) }
     }
 
     private fun describe(d: UsbDevice): String {
@@ -1815,66 +1951,327 @@ class MainActivity : Activity(), SerialInputOutputManager.Listener {
         return String.format("%04X:%04X", d.vendorId, d.productId) + if (name.isNotBlank()) " ($name)" else ""
     }
 
+    private fun safeSerial(d: UsbDevice): String = try {
+        if (usbManager.hasPermission(d)) d.serialNumber?.trim() ?: "" else ""
+    } catch (_: Exception) { "" }
+
+    private fun adapterKey(d: UsbDevice): String {
+        val sn = safeSerial(d)
+        return if (sn.isNotEmpty()) "sn:$sn" else "usb:${d.vendorId}:${d.productId}:${d.deviceName}"
+    }
+
+    private fun adapterLabel(key: String, d: UsbDevice, idx: Int = 0): String {
+        val custom = prefs().getString("usbName_$key", "")?.trim() ?: ""
+        if (custom.isNotEmpty()) return custom
+        val sn = safeSerial(d)
+        val snShort = if (sn.length > 8) "…" + sn.takeLast(6) else sn
+        val base = "USB #${idx + 1}"
+        return if (snShort.isNotEmpty()) "$base ($snShort)" else "$base (${d.deviceName.substringAfterLast('/')})"
+    }
+
+    private fun savedPanelForAdapter(sid: String, key: String): String? {
+        val pid = prefs().getString("usbPanel_${sid}_$key", null) ?: return null
+        return if (store.panel(pid) != null) pid else null
+    }
+
+    private fun savePanelForAdapter(sid: String, key: String, pid: String) {
+        prefs().edit().putString("usbPanel_${sid}_$key", pid).apply()
+    }
+
+    private fun pickPanelForSession(ps: PortSession) {
+        val sid = siteId ?: return
+        val panels = store.panels(sid)
+        val labels = panels.map { it.name } + I18n.t("newPanel")
+        AlertDialog.Builder(this).setTitle(I18n.t("choosePanel"))
+            .setItems(labels.toTypedArray()) { _, w ->
+                if (w < panels.size) {
+                    ps.panelId = panels[w].id
+                    savePanelForAdapter(sid, ps.adapterKey, panels[w].id)
+                    initSessionLiveTracking(ps)
+                    refreshLivePortsUi()
+                    updateCaptureViews()
+                } else {
+                    panelDialog(null) { newId ->
+                        ps.panelId = newId
+                        savePanelForAdapter(sid, ps.adapterKey, newId)
+                        initSessionLiveTracking(ps)
+                        refreshLivePortsUi()
+                        updateCaptureViews()
+                    }
+                }
+            }.show()
+    }
+
+    private fun renameAdapterDialog(key: String, d: UsbDevice, idx: Int) {
+        val cur = prefs().getString("usbName_$key", "")?.trim() ?: ""
+        val ed = input(I18n.t("adapterHint"), cur).apply { setSingleLine() }
+        AlertDialog.Builder(this).setTitle(I18n.t("renameAdapter"))
+            .setView(dialogBox().apply { addView(ed) })
+            .setPositiveButton(I18n.t("ok")) { _, _ ->
+                prefs().edit().putString("usbName_$key", ed.text.toString().trim()).apply()
+                singleAdapterName = adapterLabel(key, d, idx)
+                refreshLivePortsUi()
+                updateCaptureStatusText()
+            }
+            .setNegativeButton(I18n.t("cancel"), null).show()
+    }
+
+    private fun chooseAdapterDialog(drivers: List<UsbSerialDriver>, forceSwitch: Boolean = false) {
+        val sid = siteId
+        val items = drivers.mapIndexed { idx, drv ->
+            val d = drv.device
+            val key = adapterKey(d)
+            val lbl = adapterLabel(key, d, idx)
+            val pName = if (sid != null) savedPanelForAdapter(sid, key)?.let { store.panel(it)?.name } else null
+            lbl + (if (pName != null) " → $pName" else "") + " · " + describe(d)
+        }.toTypedArray()
+        AlertDialog.Builder(this).setTitle(I18n.t("pickAdapter"))
+            .setItems(items) { _, w ->
+                val drv = drivers[w]
+                if (forceSwitch) disconnect(clearSessions = true)
+                singleSelectedDeviceId = drv.device.deviceId
+                connectSingleDriver(drv, w)
+            }
+            .setNegativeButton(I18n.t("cancel"), null).show()
+    }
+
     private fun connect() {
-        if (port != null) return
         val drivers = UsbSerialProber.getDefaultProber().findAllDrivers(usbManager)
         if (drivers.isEmpty()) {
             val extra = if (usbManager.deviceList.isEmpty()) "" else " (" + usbManager.deviceList.values.joinToString { describe(it) } + ")"
             setCapture((if (usbManager.deviceList.isEmpty()) I18n.t("noUsb") else I18n.t("notFound")) + extra, true); return
         }
-        val driver = drivers[0]
-        val device = driver.device
-        if (!usbManager.hasPermission(device)) {
-            pendingConnect = true
-            val flags = if (Build.VERSION.SDK_INT >= 31) PendingIntent.FLAG_MUTABLE else 0
-            val pi = PendingIntent.getBroadcast(this, 0, Intent(ACTION_USB_PERMISSION).setPackage(packageName), flags)
-            usbManager.requestPermission(device, pi)
-            setCapture(I18n.t("askPerm"), false); return
+        if (captureKind == "live") {
+            // Живой монитор: открываем ВСЕ подключённые адаптеры на хабе (разрешения запрашиваем по очереди)
+            pendingPermQueue.clear()
+            pendingPermDevice = null
+            val toRequest = ArrayList<UsbDevice>()
+            for ((idx, drv) in drivers.withIndex()) {
+                val dev = drv.device
+                val existing = openPorts.firstOrNull { it.device.deviceId == dev.deviceId }
+                if (existing != null && existing.connected) continue
+                if (usbManager.hasPermission(dev)) {
+                    openDriverSession(drv, idx)
+                } else {
+                    toRequest.add(dev)
+                }
+            }
+            if (toRequest.isNotEmpty()) {
+                permReqTotal = toRequest.size
+                permReqDone = 0
+                pendingPermQueue.addAll(toRequest)
+                requestNextUsbPermission()
+            } else {
+                updateCaptureStatusText()
+            }
+            return
         }
+        // Обычное снятие лога / истории / тревог — один выбранный адаптер
+        if (hasOpenPort()) return
+        if (drivers.size == 1) {
+            connectSingleDriver(drivers[0], 0)
+            return
+        }
+        val selId = singleSelectedDeviceId
+        if (selId != null) {
+            val idx = drivers.indexOfFirst { it.device.deviceId == selId }
+            if (idx >= 0) { connectSingleDriver(drivers[idx], idx); return }
+        }
+        // Если за выбранной панелью уже закреплён ровно один из подключённых адаптеров — подключаем его сразу
+        val sid = siteId
+        val pid = capturePanelId
+        if (sid != null && pid != null) {
+            val matched = drivers.withIndex().filter { (_, drv) ->
+                usbManager.hasPermission(drv.device) && savedPanelForAdapter(sid, adapterKey(drv.device)) == pid
+            }
+            if (matched.size == 1) {
+                singleSelectedDeviceId = matched[0].value.device.deviceId
+                connectSingleDriver(matched[0].value, matched[0].index)
+                return
+            }
+        }
+        chooseAdapterDialog(drivers)
+    }
+
+    private fun connectSingleDriver(drv: UsbSerialDriver, idx: Int) {
+        val dev = drv.device
+        if (!usbManager.hasPermission(dev)) {
+            pendingPermQueue.clear()
+            pendingPermQueue.add(dev)
+            permReqTotal = 1
+            permReqDone = 0
+            requestNextUsbPermission()
+            return
+        }
+        openDriverSession(drv, idx)
+        updateCaptureStatusText()
+    }
+
+    private fun requestNextUsbPermission() {
+        val next = pendingPermQueue.removeFirstOrNull()
+        if (next == null) {
+            pendingPermDevice = null
+            updateCaptureStatusText()
+            return
+        }
+        pendingPermDevice = next
+        permReqDone++
+        val flags = if (Build.VERSION.SDK_INT >= 31) PendingIntent.FLAG_MUTABLE or PendingIntent.FLAG_UPDATE_CURRENT else PendingIntent.FLAG_UPDATE_CURRENT
+        val pi = PendingIntent.getBroadcast(this, next.deviceId, Intent(ACTION_USB_PERMISSION).setPackage(packageName), flags)
+        usbManager.requestPermission(next, pi)
+        if (permReqTotal > 1) setCapture(I18n.f("usbWaitingPerm", permReqDone, permReqTotal), false)
+        else setCapture(I18n.t("askPerm"), false)
+    }
+
+    private fun onUsbPermissionResult(dev: UsbDevice?, granted: Boolean) {
+        val target = dev ?: pendingPermDevice
+        pendingPermDevice = null
+        if (target != null && granted) {
+            val drivers = UsbSerialProber.getDefaultProber().findAllDrivers(usbManager)
+            val idx = drivers.indexOfFirst { it.device.deviceId == target.deviceId }
+            if (idx >= 0) openDriverSession(drivers[idx], idx)
+        } else if (!granted && pendingPermQueue.isEmpty() && !hasOpenPort()) {
+            setCapture(I18n.t("permDenied"), true)
+            return
+        }
+        if (pendingPermQueue.isNotEmpty()) requestNextUsbPermission()
+        else updateCaptureStatusText()
+    }
+
+    private fun onUsbDetached(dev: UsbDevice?) {
+        if (openPorts.isEmpty()) return
+        if (dev == null) {
+            disconnect(clearSessions = false)
+            setCapture(I18n.t("detached"), true)
+            return
+        }
+        val idx = openPorts.indexOfFirst { it.device.deviceId == dev.deviceId }
+        if (idx < 0) return
+        val ps = openPorts[idx]
+        closeSessionPort(ps)
+        val lbl = adapterLabel(ps.adapterKey, ps.device, idx)
+        if (hasOpenPort()) {
+            toast(I18n.f("adapterDetached", lbl))
+            updateCaptureStatusText()
+        } else {
+            setCapture(I18n.t("detached"), true)
+        }
+    }
+
+    private fun assignDefaultPanel(key: String): String? {
+        val sid = siteId ?: return capturePanelId
+        val panels = store.panels(sid)
+        val saved = savedPanelForAdapter(sid, key)
+        if (saved != null) return saved
+        val used = openPorts.filter { it.connected }.mapNotNull { it.panelId }.toSet()
+        val cp = capturePanelId
+        if (cp != null && cp !in used && panels.any { it.id == cp }) return cp
+        return panels.firstOrNull { it.id !in used }?.id ?: cp ?: panels.firstOrNull()?.id
+    }
+
+    private fun openDriverSession(driver: UsbSerialDriver, idx: Int) {
+        val device = driver.device
         val connection = usbManager.openDevice(device)
-        if (connection == null) { setCapture(I18n.t("openFail"), true); return }
+        if (connection == null) {
+            if (!hasOpenPort()) setCapture(I18n.t("openFail"), true)
+            return
+        }
         val p = driver.ports[0]
         try {
             p.open(connection)
             p.setParameters(baud(), 8, UsbSerialPort.STOPBITS_1, UsbSerialPort.PARITY_NONE)
             try { p.setDTR(true); p.setRTS(true) } catch (_: Exception) {}
         } catch (e: Exception) {
-            setCapture(I18n.t("portErr") + e.message, true)
+            if (!hasOpenPort()) setCapture(I18n.t("portErr") + e.message, true)
             try { p.close() } catch (_: Exception) {}
             return
         }
-        port = p
-        ioManager = SerialInputOutputManager(p, this).also { it.start() }
-        setCapture(I18n.f("connected", describe(device), baud()), false)
-    }
-
-    private fun disconnect() {
-        mainHandler.removeCallbacks(liveFlush)
-        ioManager?.let { try { it.stop() } catch (_: Exception) {} }
-        ioManager = null
-        port?.let { try { it.close() } catch (_: Exception) {} }
-        port = null
-        captureConnectBtn?.text = I18n.t("connect")
-    }
-
-    override fun onNewData(data: ByteArray) {
-        mainHandler.post {
-            if (captureBytes.size() < MAX_CAPTURE_BYTES) captureBytes.write(data)
-            liveLastTime = SimpleDateFormat("HH:mm:ss", Locale.US).format(Date())
-            if (captureKind == "live") {
-                if (livePendingBeep) { livePendingBeep = false; beepLive() }
-                mainHandler.removeCallbacks(liveFlush)
-                mainHandler.postDelayed(liveFlush, 1200)
-            } else {
-                // байты — сразу, на каждый пакет; разбор событий — не чаще двух раз в секунду
-                captureCounterView?.text = I18n.f("received", captureBytes.size(), lastEventCount)
+        val key = adapterKey(device)
+        val sn = safeSerial(device)
+        val snShort = if (sn.length > 8) "…" + sn.takeLast(6) else sn
+        val sid = siteId
+        val pid = if (captureKind == "live") assignDefaultPanel(key) else capturePanelId
+        if (sid != null && pid != null && captureKind != "live") {
+            savePanelForAdapter(sid, key, pid)
+        }
+        singleAdapterName = adapterLabel(key, device, idx)
+        // Если для этого адаптера уже есть отключённая сессия в Live Monitor — переиспользуем её буфер!
+        val reuse = openPorts.firstOrNull { it.adapterKey == key && !it.connected }
+        val session = if (reuse != null) {
+            reuse.port = p
+            reuse.connected = true
+            if (reuse.panelId == null) reuse.panelId = pid
+            reuse
+        } else {
+            val s = PortSession(device, key, snShort, p, pid)
+            if (captureKind == "live") initSessionLiveTracking(s)
+            openPorts.add(s)
+            s
+        }
+        session.flushRunnable = Runnable { flushLivePush(session) }
+        val listener = object : SerialInputOutputManager.Listener {
+            override fun onNewData(data: ByteArray) {
+                mainHandler.post { handleNewData(session, data) }
             }
-            if (!renderScheduled) { renderScheduled = true; mainHandler.postDelayed(captureRender, 500) }
+            override fun onRunError(e: Exception) {
+                mainHandler.post {
+                    if (session.connected) {
+                        closeSessionPort(session)
+                        if (hasOpenPort()) updateCaptureStatusText()
+                        else setCapture(I18n.t("lost") + e.message, true)
+                    }
+                }
+            }
+        }
+        session.ioManager = SerialInputOutputManager(p, listener).also { it.start() }
+    }
+
+    private fun updateCaptureStatusText() {
+        val active = openPorts.filter { it.connected }
+        if (active.isEmpty()) {
+            setCapture(I18n.t("notConnected"), false)
+        } else if (active.size == 1) {
+            val ps = active[0]
+            val lbl = adapterLabel(ps.adapterKey, ps.device, 0)
+            setCapture(I18n.f("connected", "$lbl · ${describe(ps.device)}", baud()), false)
+        } else {
+            setCapture(I18n.f("connectedMulti", active.size, baud()), false)
         }
     }
 
-    override fun onRunError(e: Exception) {
-        mainHandler.post { if (port != null) { disconnect(); setCapture(I18n.t("lost") + e.message, true) } }
+    private fun closeSessionPort(ps: PortSession) {
+        ps.flushRunnable?.let { mainHandler.removeCallbacks(it) }
+        ps.ioManager?.let { try { it.stop() } catch (_: Exception) {} }
+        ps.ioManager = null
+        ps.port?.let { try { it.close() } catch (_: Exception) {} }
+        ps.port = null
+        ps.connected = false
+    }
+
+    private fun disconnect(clearSessions: Boolean = true) {
+        pendingPermQueue.clear()
+        pendingPermDevice = null
+        for (ps in openPorts) closeSessionPort(ps)
+        if (clearSessions) openPorts.clear()
+        captureConnectBtn?.text = I18n.t("connect")
+        if (captureKind == "live") refreshLivePortsUi()
+    }
+
+    private fun handleNewData(ps: PortSession, data: ByteArray) {
+        val now = SimpleDateFormat("HH:mm:ss", Locale.US).format(Date())
+        ps.lastTime = now
+        if (captureKind == "live") {
+            if (ps.bytes.size() < MAX_CAPTURE_BYTES) ps.bytes.write(data)
+            if (ps.pendingBeep) { ps.pendingBeep = false; beepLive() }
+            ps.flushRunnable?.let { r ->
+                mainHandler.removeCallbacks(r)
+                mainHandler.postDelayed(r, 1200)
+            }
+        } else {
+            if (captureBytes.size() < MAX_CAPTURE_BYTES) captureBytes.write(data)
+            captureCounterView?.text = I18n.f("received", captureBytes.size(), lastEventCount)
+        }
+        if (!renderScheduled) { renderScheduled = true; mainHandler.postDelayed(captureRender, 500) }
     }
 
     // ================================================================ Логи объекта
