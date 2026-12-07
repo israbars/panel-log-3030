@@ -550,15 +550,17 @@ class MainActivity : Activity() {
         }
         // сводка
         val active = faults.count { it.active }
-        var fixedN = 0; var newN = 0
+        var fixedN = 0
+        val newIds = newFaultIds(panels, logs)
         for (p in panels) {
             if (panelSel != null && p.id != panelSel) continue
             val pl = logs.filter { it.panelId == p.id }
             if (pl.size >= 2) {
                 val b = store.logFaultIds(pl[0].id); val a = store.logFaultIds(pl[1].id)
-                fixedN += a.count { it !in b }; newN += b.count { it !in a }
+                fixedN += a.count { it !in b }
             }
         }
+        val newN = newIds.size
         if (logs.isNotEmpty()) box.addView(tv(I18n.f("summary", fmt(logs[0].ts), active, fixedN, newN), 13f, color = Color.rgb(60, 66, 75))
             .apply { setPadding(0, dp(10), 0, dp(2)) })
         // поиск
@@ -571,14 +573,28 @@ class MainActivity : Activity() {
             })
         }
         box.addView(search)
-        // вкладки
-        val tabs = listOf(I18n.t("tabActive"), I18n.t("tabFixed"), I18n.t("tabAll"))
+        // вкладки: Активные · Новые (с прошлого лога) · Все (включая устранённые)
+        val newTabLabel = I18n.t("tabNew") + if (newN > 0) " · $newN" else ""
+        val tabs = listOf(I18n.t("tabActive"), newTabLabel, I18n.t("tabAll"))
         val tabRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         tabs.forEachIndexed { i, label ->
             val b = Button(this).apply {
                 text = label; isAllCaps = false; textSize = 13f
-                background = rounded(if (i == tab) Color.rgb(21, 24, 28) else Color.WHITE, 18, Color.rgb(195, 201, 209))
-                setTextColor(if (i == tab) Color.WHITE else Color.rgb(21, 24, 28))
+                val activeNew = i == 1 && newN > 0 && i != tab
+                background = rounded(
+                    when {
+                        i == tab -> Color.rgb(21, 24, 28)
+                        activeNew -> Color.rgb(255, 242, 242)
+                        else -> Color.WHITE
+                    },
+                    18,
+                    if (activeNew) Color.rgb(210, 60, 60) else Color.rgb(195, 201, 209)
+                )
+                setTextColor(when {
+                    i == tab -> Color.WHITE
+                    activeNew -> Color.rgb(179, 38, 30)
+                    else -> Color.rgb(21, 24, 28)
+                })
                 setOnClickListener { tab = i; render() }
             }
             tabRow.addView(b, LinearLayout.LayoutParams(0, dp(40), 1f).apply { marginEnd = dp(4) })
@@ -591,6 +607,20 @@ class MainActivity : Activity() {
         return sv
     }
 
+    /** IDs неисправностей, появившихся в последнем логе по сравнению с предыдущим (по выбранным панелям). */
+    private fun newFaultIds(panels: List<Panel>, logs: List<LogRec>): Set<String> {
+        val out = HashSet<String>()
+        for (p in panels) {
+            if (panelSel != null && p.id != panelSel) continue
+            val pl = logs.filter { it.panelId == p.id }
+            if (pl.size >= 2) {
+                val b = store.logFaultIds(pl[0].id); val a = store.logFaultIds(pl[1].id)
+                for (id in b) if (id !in a) out.add(id)
+            }
+        }
+        return out
+    }
+
     private fun fillFaultList() {
         val list = faultListBox ?: return
         val sid = siteId ?: return
@@ -600,20 +630,25 @@ class MainActivity : Activity() {
         val logs = store.logs(sid)
         val lastTsBy = panels.associate { p -> p.id to (logs.firstOrNull { it.panelId == p.id }?.ts ?: 0L) }
         val countBy = panels.associate { p -> p.id to logs.count { it.panelId == p.id } }
+        val newIds = if (tab == 1) newFaultIds(panels, logs) else emptySet()
         val q = searchText.trim().lowercase()
         val faults = store.faults(sid).filter { panelSel == null || it.panelId == panelSel || it.panelId.isEmpty() }.filter {
-            when (tab) { 0 -> it.active; 1 -> !it.active; else -> true }
+            when (tab) {
+                0 -> it.active
+                1 -> it.active && it.id in newIds
+                else -> true
+            }
         }.filter {
             q.isEmpty() || listOf(it.address, it.zone, it.label, it.label2, it.problem, it.node, it.devType,
                 PanelDecoder.ru(it.problem) ?: "", store.actionText(it.action), it.comment)
                 .any { s -> s.lowercase().contains(q) }
-        }.let { fs -> if (tab == 1) fs.sortedByDescending { it.resolvedTs } else fs.sortedBy {
-            // сверху — что ещё нужно устранить; ниже «не актуально»; в самом конце «починил»
-            // ошибки панели → «не актуально» → записи техника → «починил» → убранные из отчёта
-            when { it.hidden -> 4; it.active && it.repaired -> 3; it.isManual -> 2; it.parked -> 1; else -> 0 }
-        } }
+        }.sortedWith(compareBy<Fault>(
+            { if (!it.active) 5 else when { it.hidden -> 4; it.repaired -> 3; it.isManual -> 2; it.parked -> 1; else -> 0 } },
+            { if (!it.active) -it.resolvedTs else 0L }
+        ))
         if (faults.isEmpty()) {
-            list.addView(tv(I18n.t("noFaults"), 14f, color = Color.DKGRAY).apply { setPadding(0, dp(12), 0, 0) })
+            val emptyMsg = if (tab == 1 && q.isEmpty()) I18n.t("noNewFaults") else I18n.t("noFaults")
+            list.addView(tv(emptyMsg, 14f, color = Color.DKGRAY).apply { setPadding(0, dp(12), 0, 0) })
             list.addView(entryButton())
             return
         }
