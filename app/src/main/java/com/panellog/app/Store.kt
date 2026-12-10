@@ -146,6 +146,10 @@ class Store(private val ctx: Context) : SQLiteOpenHelper(ctx, "g1.db", null, 7) 
         "SELECT id,site_id,panel_id,kind,ts,raw,events FROM records WHERE site_id=? ORDER BY ts DESC", arrayOf(siteId)
     ) { c -> RecordRec(c.getString(0), c.getString(1), c.getString(2) ?: "", c.getString(3), c.getLong(4), c.getString(5), c.getInt(6)) }
 
+    fun updateRecordEvents(id: String, events: Int) {
+        writableDatabase.update("records", ContentValues().apply { put("events", events) }, "id=?", arrayOf(id))
+    }
+
     fun deleteRecord(r: RecordRec) {
         try { File(r.raw).delete() } catch (_: Exception) {}
         writableDatabase.delete("records", "id=?", arrayOf(r.id))

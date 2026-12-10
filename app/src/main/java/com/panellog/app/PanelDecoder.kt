@@ -195,7 +195,8 @@ object PanelDecoder {
 
     // Время: «11:41:06» (24 ч) или «11:16:59P» / «10:05:38A» (12 ч, AM/PM — бывает на части панелей)
     // Месяц бывает числом («09») или словом на иврите/англ. (напр. «מאי» в визуальном виде «יאמ», «MAY»).
-    private val TIME = Regex("(\\d{1,2}:\\d\\d:\\d\\d)([AP]?)\\s+'(\\S)\\s+(\\S{1,4})\\s+(\\S{1,4}),?\\s+(\\d{4})(?:\\s+((?:N\\d{1,3}\\s*)?L\\d{1,2}[DM]\\d{1,3}))?")
+    // Год обычно 4 цифры («2026»), но на части панелей с длинным сетевым адресом N001... и AM/PM обрезается до 3 («202»).
+    private val TIME = Regex("(\\d{1,2}:\\d\\d:\\d\\d)([AP]?)\\s+'(\\S)\\s+(\\S{1,4})\\s+(\\S{1,4}),?\\s+(\\d{3,4})(?:\\s+((?:N\\d{1,3}\\s*)?L\\d{1,2}[DM]\\d{1,3}))?")
 
     private val MONTHS: Map<String, String> = mapOf(
         "ינו" to "01", "פבר" to "02", "מרץ" to "03", "מרס" to "03",
@@ -240,6 +241,27 @@ object PanelDecoder {
         return logical(s.substring(a, minOf(b, s.length)))
     }
 
+    /** В зеркальной раскладке левые 40 колонок содержат label2 (слева) и label (справа); режем по пробельному разрыву у колонки ~21. */
+    private fun splitMirroredLabels(line1: String): Pair<String, String> {
+        val s = if (line1.length > 40) line1.substring(0, 40) else line1
+        if (s.isBlank()) return "" to ""
+        if (s.take(minOf(19, s.length)).isBlank()) return logical(s) to ""
+        val gaps = Regex(" {2,}").findAll(s)
+            .filter { it.range.first > 0 && it.range.last < s.length - 1 }
+            .filter { it.range.first in 10..28 || it.range.last in 12..30 }
+            .toList()
+        val cut = gaps.minByOrNull { kotlin.math.abs((it.range.first + it.range.last) / 2 - 21) }
+            ?.let { (it.range.first + it.range.last + 1) / 2 }
+            ?: minOf(20, s.length)
+        return logical(s.substring(cut)) to logical(s.substring(0, cut))
+    }
+
+    private fun fixYear(yr: String): String {
+        if (yr.length >= 4) return yr
+        val cur = java.util.Calendar.getInstance().get(java.util.Calendar.YEAR).toString()
+        return if (cur.startsWith(yr)) cur else yr.padEnd(4, '0')
+    }
+
     /** Название отчёта из строки со звёздочками. */
     fun title(visual: List<String>): String =
         visual.firstOrNull { it.contains("***") }?.let { logical(it.replace('*', ' ')) } ?: ""
@@ -278,7 +300,7 @@ object PanelDecoder {
                 usFormat -> p4
                 else -> p5
             }
-            val date = day + "." + month + "." + m.groupValues[6]
+            val date = day + "." + month + "." + fixYear(m.groupValues[6])
             val time = time24(m.groupValues[1], m.groupValues[2])
             val foundAddr = addrLeft.ifEmpty { addrRight.ifEmpty { addrAny } }
             if (addrRight.isNotEmpty() && !mirrored) {
@@ -299,11 +321,12 @@ object PanelDecoder {
                 val zm = ZONE.find(tail)
                 val devType = logical(if (zm != null) tail.substring(0, zm.range.first) else tail)
                 val zoneLabel = if (zm != null) logical(tail.substring(zm.range.last + 1)) else ""
+                val (lbl, lbl2) = splitMirroredLabels(line1)
                 out.add(PanelEvent(
                     event = evR,
                     problem = seg(line1, 40, 60),
-                    label = seg(line1, 20, 40),
-                    label2 = seg(line1, 0, 20),
+                    label = lbl,
+                    label2 = lbl2,
                     zoneLabel = zoneLabel,
                     zone = zm?.value ?: "",
                     devType = devType,
@@ -353,6 +376,7 @@ object PanelDecoder {
         "אישור אזעקה" to "тревога подтверждена (ACK)",
         "אישור אזעקת אש" to "пожарная тревога подтверждена (ACK)",
         "מנוקה אזעקה" to "тревога сброшена",
+        "מנוקה אזעקת אש" to "пожарная тревога сброшена",
         "אזעקה מקדימה" to "предварительная тревога",
         "פיקוח" to "контроль (Supervisory)",
         "אישור פיקוח" to "контроль подтверждён (ACK)",

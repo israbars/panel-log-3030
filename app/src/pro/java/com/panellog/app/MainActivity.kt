@@ -2384,7 +2384,8 @@ class MainActivity : Activity() {
     private fun openRecord(r: RecordRec) {
         val all = try { PanelDecoder.decode(File(r.raw).readBytes()).let { d -> if (d.graphic) PanelDecoder.parse(d.visualLines) else emptyList() } }
             catch (_: Exception) { emptyList() }
-        recRec = r
+        if (all.size != r.events) store.updateRecordEvents(r.id, all.size)
+        recRec = r.copy(events = all.size)
         recEvents = RecordExport.select(all, 0)   // новые сверху
         recHay = recEvents.map { e ->
             listOf(e.date, e.time, e.event, e.problem, e.address, e.zone, e.zoneLabel, e.label, e.label2, e.devType, e.node,
